@@ -1,3 +1,4 @@
+import { appendToMapList } from "../appendToMapList.js";
 import { nativeExportCorrespondenceKey } from "./javascriptNativeExportFacts.js";
 import { canonicalJson } from "../comparisonSemantics.js";
 import {
@@ -5,26 +6,19 @@ import {
   compositeKey,
 } from "../unicodeCodePointOrder.js";
 import type { ApplicationNode } from "./javascriptApplicationGraphSchemas.js";
+import type { ApplicationVersionComparisonItem } from "./javascriptApplicationVersionComparisonSchemas.js";
 import type { JsonValue } from "../jsonValue.js";
 import { applicationEndpointCorrespondence } from "./javascriptApplicationEndpointCorrespondence.js";
 
 /** One deterministic one-to-one match between two graph versions. */
-type ApplicationVersionPairMatch =
-  | {
-      readonly basis:
-        | "exact-node-identity"
-        | "exact-content-digest"
-        | "exact-module-source-digest";
-      readonly confidence: "exact";
-    }
-  | {
-      readonly basis: "source-map-identity";
-      readonly confidence: "high";
-    }
-  | {
-      readonly basis: "structural-fingerprint" | "semantic-key";
-      readonly confidence: "medium";
-    };
+type ApplicationVersionPairMatch<
+  Match = Extract<
+    ApplicationVersionComparisonItem["match"],
+    { status: "matched" }
+  >,
+> = {
+  readonly [K in keyof Match as Extract<K, "basis" | "confidence">]: Match[K];
+};
 
 export type ApplicationVersionNodePair = {
   readonly left: ApplicationNode;
@@ -155,9 +149,7 @@ const nodesByKey = (
   for (const node of nodes) {
     const key = keyFor(node);
     if (key === null) continue;
-    const group = output.get(key);
-    if (group === undefined) output.set(key, [node]);
-    else group.push(node);
+    appendToMapList(output, key, node);
   }
   return output;
 };
@@ -251,6 +243,11 @@ const semanticKey = (node: ApplicationNode): string | null => {
   return value === null ? null : `semantic\0${node.kind}\0${value}`;
 };
 
+/** Kinds keyed by one literal name, unless that name is a dynamic expression. */
+const LITERAL_NAME_PROPERTIES: Partial<
+  Record<ApplicationNode["kind"], string>
+> = { "ipc-channel": "channel", "url-scheme": "scheme" };
+
 const semanticValue = (
   node: ApplicationNode,
   properties: Readonly<Record<string, JsonValue>>,
@@ -262,10 +259,13 @@ const semanticValue = (
       properties.storage_kind,
       properties.name ?? properties.mechanism,
     );
-  if (node.kind === "ipc-channel")
-    return properties.resolution === "dynamic"
+  const literalKey = LITERAL_NAME_PROPERTIES[node.kind];
+  if (literalKey !== undefined)
+    return ["dynamic", "invalid-literal"].includes(
+      String(properties.resolution),
+    )
       ? null
-      : (exactString(properties.channel) ?? firstLabel(node));
+      : (exactString(properties[literalKey]) ?? firstLabel(node));
   if (node.kind === "context-bridge-api")
     return (
       firstLabel(node) ??
@@ -295,7 +295,7 @@ const firstProperties = (node: ApplicationNode) =>
 const firstLabel = (node: ApplicationNode): string | null =>
   node.observations.find(({ label }) => label !== null)?.label ?? null;
 
-const uniqueStringProperty = (
+export const uniqueStringProperty = (
   node: ApplicationNode,
   name: string,
 ): string | null => {
