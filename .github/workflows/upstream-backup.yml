@@ -1,0 +1,110 @@
+name: Hourly upstream backup
+
+on:
+  schedule:
+    - cron: '31 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hourly-upstream-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    if: github.repository_owner == 'galact-byte'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_REPOSITORY: ${{ github.repository }}
+      TARGET_URL: https://github.com/${{ github.repository }}.git
+      UPSTREAM_URL: https://github.com/morluto/rea.git
+    steps:
+      - name: Preserve upstream history without modifying the default branch
+        id: backup
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
+
+          upstream_info="$(git ls-remote --symref "$UPSTREAM_URL" HEAD)"
+          upstream_ref="$(awk '$1 == "ref:" && $3 == "HEAD" {print $2}' <<< "$upstream_info")"
+          upstream_sha="$(awk '$2 == "HEAD" && $1 != "ref:" {print $1}' <<< "$upstream_info")"
+          if [[ ! "$upstream_ref" == refs/heads/* || ! "$upstream_sha" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo '::error::Upstream has no readable default-branch commit.'
+            exit 1
+          fi
+          backup_ref=refs/heads/upstream-backup
+          snapshot_ref="refs/tags/upstream-snapshots/$upstream_sha"
+          existing="$(git ls-remote --refs "$TARGET_URL" "$backup_ref" "$snapshot_ref")"
+          previous="$(awk -v ref="$backup_ref" '$2 == ref {print $1}' <<< "$existing")"
+          snapshot="$(awk -v ref="$snapshot_ref" '$2 == ref {print $1}' <<< "$existing")"
+          if [[ -n "$snapshot" && "$snapshot" != "$upstream_sha" ]]; then
+            echo '::error::An existing snapshot tag points to another commit; refusing to overwrite it.'
+            exit 1
+          fi
+          if [[ "$previous" == "$upstream_sha" && "$snapshot" == "$upstream_sha" ]]; then
+            printf '### Upstream backup\n\nUpstream unchanged: `%s`. No history downloaded or refs changed.\n' "$upstream_sha" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git init --bare "$RUNNER_TEMP/upstream-backup.git"
+          cd "$RUNNER_TEMP/upstream-backup.git"
+          git remote add origin "$TARGET_URL"
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags --no-recurse-submodules upstream "$upstream_sha"
+          if [[ -z "$snapshot" ]]; then
+            git push origin "$upstream_sha:$snapshot_ref"
+          fi
+          if [[ -z "$previous" ]]; then
+            git push origin "$upstream_sha:$backup_ref"
+            result='Created upstream backup branch.'
+          else
+            git fetch --no-tags --no-recurse-submodules origin "$backup_ref:refs/heads/previous-backup"
+            if git merge-base --is-ancestor refs/heads/previous-backup "$upstream_sha"; then
+              git push origin "$upstream_sha:$backup_ref"
+              result='Updated upstream backup branch without force.'
+            else
+              result='History diverged; saved the new snapshot and preserved the existing backup branch.'
+              echo "::warning::$result"
+            fi
+          fi
+          {
+            printf '### Upstream backup\n\n'
+            printf -- '- Source: %s (`%s`)\n' "$UPSTREAM_URL" "$upstream_ref"
+            printf -- '- Commit: `%s`\n' "$upstream_sha"
+            printf -- '- Snapshot: `%s`\n' "$snapshot_ref"
+            printf -- '- Result: %s\n' "$result"
+            printf '\nDefault-branch contents were not modified. Release attachments and Git LFS objects are not included.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the schedule active after 35 days without repository pushes
+        id: keepalive
+        shell: bash
+        run: |
+          set -euo pipefail
+          metadata="$(gh api "repos/$TARGET_REPOSITORY")"
+          pushed_at="$(jq -er '.pushed_at' <<< "$metadata")"
+          age=$(( $(date +%s) - $(date -d "$pushed_at" +%s) ))
+          if (( age < 35 * 86400 )); then
+            exit 0
+          fi
+          branch="$(jq -er '.default_branch' <<< "$metadata")"
+          encoded_branch="$(jq -rn --arg value "$branch" '$value | @uri')"
+          base="$(gh api "repos/$TARGET_REPOSITORY/git/ref/heads/$encoded_branch" --jq '.object.sha')"
+          tree="$(gh api "repos/$TARGET_REPOSITORY/git/commits/$base" --jq '.tree.sha')"
+          # Reuse the exact tree so keepalive cannot change source or workflow files.
+          commit="$(gh api --method POST "repos/$TARGET_REPOSITORY/git/commits" \
+            -f message='chore: keep upstream backup schedule active' \
+            -f tree="$tree" -f "parents[]=$base" --jq '.sha')"
+          gh api --method PATCH "repos/$TARGET_REPOSITORY/git/refs/heads/$encoded_branch" \
+            -f sha="$commit" -F force=false > /dev/null
+          printf '\nCreated a schedule keepalive commit; file contents are unchanged.\n' >> "$GITHUB_STEP_SUMMARY"
