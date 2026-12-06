@@ -20,7 +20,7 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.FORK_BACKUP_TOKEN || github.token }}
       TARGET_REPOSITORY: ${{ github.repository }}
       TARGET_URL: https://github.com/${{ github.repository }}.git
       UPSTREAM_URL: https://github.com/morluto/rea.git
