@@ -15,24 +15,35 @@ concurrency:
 jobs:
   backup:
     if: github.repository_owner == 'galact-byte'
+    environment: upstream-backup
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ secrets.FORK_BACKUP_TOKEN || github.token }}
       TARGET_REPOSITORY: ${{ github.repository }}
       TARGET_URL: https://github.com/${{ github.repository }}.git
       UPSTREAM_URL: https://github.com/morluto/rea.git
     steps:
+      - name: Create repository-scoped backup token
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: Iv23liyeSq5mZMuLjtdr
+          private-key: ${{ secrets.BACKUP_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
       - name: Preserve upstream history without modifying the default branch
         id: backup
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         shell: bash
         run: |
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
           export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_KEY_0="http.${TARGET_URL}.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
 
           upstream_info="$(git ls-remote --symref "$UPSTREAM_URL" HEAD)"
@@ -88,6 +99,8 @@ jobs:
 
       - name: Keep the schedule active after 35 days without repository pushes
         id: keepalive
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
